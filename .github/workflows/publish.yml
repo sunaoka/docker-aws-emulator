@@ -1,0 +1,160 @@
+name: Publish Docker image
+
+on:
+  schedule:
+    - cron: '17 * * * *'
+  push:
+    branches: [main]
+    paths:
+      - Dockerfile
+      - docker-entrypoint.sh
+      - .github/workflows/publish.yml
+  workflow_dispatch:
+
+permissions:
+  contents: write
+  packages: write
+
+concurrency: publish-docker-image
+
+defaults:
+  run:
+    shell: bash -euo pipefail {0}
+
+env:
+  IMAGE: sunaoka/aws-emulator
+
+jobs:
+  publish:
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: main
+
+      - name: Update Dockerfile to the latest AWS Emulator LTS version
+        id: version
+        run: |
+          base_url=https://downloads.aws.com/aws-emulator/packages/aws-emulator/LTS
+          version=$(
+            curl -fsSL --retry 3 --connect-timeout 10 --max-time 30 "${base_url}/versions.json" | jq -er '
+              [
+                .versions[]
+                | select(.productId == "aws-emulator" and .releaseStream == "LTS")
+                | .version
+                | select(test("^[0-9]+([.][0-9]+){3}$"))
+              ]
+              | max_by(split(".") | map(tonumber))
+            '
+          )
+
+          current=$(sed -n 's/^ARG AWS_EMULATOR_VERSION=//p' Dockerfile)
+          [[ "${current}" =~ ^[0-9]+([.][0-9]+){3}$ ]]
+          if dpkg --compare-versions "${version}" lt "${current}"; then
+            echo "Refusing to downgrade AWS Emulator from ${current} to ${version}" >&2
+            exit 1
+          fi
+
+          # Pushes and manual runs can rebuild the image even when the LTS version is unchanged.
+          changed=false
+          if [ "${version}" != "${current}" ]; then
+            changed=true
+          elif [ "${GITHUB_EVENT_NAME}" = schedule ]; then
+            echo "skip=true" >> "${GITHUB_OUTPUT}"
+            exit 0
+          fi
+
+          # The fourth component is the RPM release (1.0.1376.1 -> 1.0.1376-1).
+          rpm_version="${version%.*}-${version##*.}"
+          for arch in x86_64 aarch64; do
+            url="${base_url}/aws-emulator-${rpm_version}-${arch}.rpm"
+            echo "Checking ${url}"
+            curl -fsSL --head --retry 3 --connect-timeout 10 --max-time 30 -o /dev/null "${url}"
+          done
+
+          if [ "${changed}" = true ]; then
+            arg="ARG AWS_EMULATOR_VERSION=${version}"
+            sed -i "s/^ARG AWS_EMULATOR_VERSION=.*/${arg}/" Dockerfile
+            grep -Fx "${arg}" Dockerfile
+          fi
+
+          # Match upstream Git tags by omitting the RPM release from both image and Git tags.
+          echo "version=${version%.*}" >> "${GITHUB_OUTPUT}"
+          echo "changed=${changed}" >> "${GITHUB_OUTPUT}"
+
+      - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        if: steps.version.outputs.skip != 'true'
+        with:
+          username: ${{ secrets.DOCKERHUB_USERNAME }}
+          password: ${{ secrets.DOCKERHUB_TOKEN }}
+
+      - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        if: steps.version.outputs.skip != 'true'
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - uses: docker/setup-qemu-action@99012661954931238ded8c8b007157a8430204e1 # v4.4.0
+        if: steps.version.outputs.skip != 'true'
+        with:
+          platforms: arm64
+
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+        if: steps.version.outputs.skip != 'true'
+
+      - name: Build and test both architectures
+        if: steps.version.outputs.skip != 'true'
+        run: |
+          for platform in linux/amd64 linux/arm64; do
+            echo "Testing ${platform}"
+
+            docker buildx build --platform "${platform}" --load -t aws-emulator-test .
+            container=$(docker run -d --platform "${platform}" aws-emulator-test)
+            trap 'docker logs "${container}"; docker rm -f "${container}"' EXIT
+
+            start=${SECONDS}
+            while true; do
+              state=$(docker inspect -f '{{.State.Status}}:{{.State.Health.Status}}' "${container}")
+              [ "${state}" = running:healthy ] && break
+
+              if [ "${state}" != running:starting ] || (( SECONDS - start >= 90 )); then
+                echo "Container failed to become healthy: ${state}" >&2
+                exit 1
+              fi
+
+              sleep 1
+            done
+
+            docker exec "${container}" aws s3 ls
+
+            docker rm -f "${container}"
+            trap - EXIT
+          done
+
+      - uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        if: steps.version.outputs.skip != 'true'
+        with:
+          context: .
+          platforms: linux/amd64,linux/arm64
+          push: true
+          labels: org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}
+          tags: |
+            ghcr.io/${{ env.IMAGE }}:${{ steps.version.outputs.version }}
+            ghcr.io/${{ env.IMAGE }}:latest
+            docker.io/${{ env.IMAGE }}:${{ steps.version.outputs.version }}
+            docker.io/${{ env.IMAGE }}:latest
+
+      - name: Commit the updated Dockerfile and tag the release
+        if: steps.version.outputs.changed == 'true'
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+
+          git commit -m "Update AWS Emulator to v${VERSION}" -- Dockerfile
+          git tag -a "v${VERSION}" -m "Release v${VERSION}"
+          git push --atomic origin HEAD:main "refs/tags/v${VERSION}"
