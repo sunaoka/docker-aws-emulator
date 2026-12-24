@@ -73,6 +73,16 @@ Mount a directory at `/home/emulator/init/ready.d` to create resources on startu
 The container runs each `*.sh` file with Bash in filename order after AWS Emulator is ready.
 The HTTP endpoint starts accepting requests only after all scripts succeed.
 
+Initialization scripts run as a non-root user (UID 1000). Make sure this user can read the mounted scripts.
+
+The image includes the following tools for initialization scripts.
+
+- AWS CLI v2 (`aws`)
+- JSON processing (`jq`)
+- Archive and compression utilities (`gzip`, `tar`, `unzip`, `zip`)
+- File search and batch processing (`find`, `xargs`)
+- HTTP client (`curl`)
+
 For example, create `ready.d/01-create-bucket.sh` with the following contents.
 
 ```bash
