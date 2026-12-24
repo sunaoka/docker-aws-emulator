@@ -11,7 +11,15 @@ RUN <<'EOT' sh -ex
   rpm_version="${AWS_EMULATOR_VERSION%.*}-${AWS_EMULATOR_VERSION##*.}"
   rpm -i "https://downloads.aws.com/aws-emulator/packages/aws-emulator/LTS/aws-emulator-${rpm_version}-$(uname -m).rpm"
 
-  dnf -y install awscli-2 socat
+  dnf install -y \
+      awscli-2 \
+      findutils \
+      gzip \
+      jq \
+      socat \
+      tar \
+      unzip \
+      zip
   dnf clean all
 
   exit 0
