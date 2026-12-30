@@ -2,7 +2,7 @@
 # check=skip=SecretsUsedInArgOrEnv;error=true
 FROM public.ecr.aws/amazonlinux/amazonlinux:2023-minimal
 
-ARG AWS_EMULATOR_VERSION=1.0.1505.1
+ARG AWS_EMULATOR_VERSION=1.0.1507.1
 
 RUN <<'EOT' sh -ex
   mkdir /home/emulator
